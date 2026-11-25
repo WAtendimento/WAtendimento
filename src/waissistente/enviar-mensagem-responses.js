@@ -149,7 +149,7 @@ async function enviaMensagemResponses({ data }) {
   // Chamada a Responses API
   // ------------------------------------------------------------------
 
-  const MAX_VOLTAS_FUNCAO = 3;
+  const MAX_VOLTAS_FUNCAO = 10;
 
   // semTools na ultima volta: sem elas o modelo nao consegue pedir funcao de
   // novo e escreve a resposta, em vez de a pessoa ficar sem nada
