@@ -29,6 +29,53 @@ const { executarFuncao } = require("./executar-funcao");
  *
  * @returns {Promise<Object>} O conteudo JSON parseado da resposta do bot.
  */
+const LIMITE_RETORNO_FUNCAO = 20000;
+
+/**
+ * Cabe o retorno da funcao no limite enviado ao modelo.
+ *
+ * Cortar o JSON no meio entrega ao modelo um resultado incompleto sem aviso,
+ * e ele analisa como se fosse tudo. Aqui as linhas sao reduzidas ate caber,
+ * e o retorno diz quantas existiam e quantas foram, para ele avisar a pessoa
+ * ou agrupar no SQL.
+ */
+function caberNoLimite(resultado, limite = LIMITE_RETORNO_FUNCAO) {
+  const inteiro = JSON.stringify(resultado);
+  if (inteiro.length <= limite) return inteiro;
+
+  if (Array.isArray(resultado?.linhas) && resultado.linhas.length) {
+    const total = resultado.linhas.length;
+    const montar = n => JSON.stringify({
+      ...resultado,
+      linhas: resultado.linhas.slice(0, n),
+      cortado: true,
+      total_de_linhas: total,
+      linhas_enviadas: n,
+      aviso_do_corte: `A consulta trouxe ${total} linhas e so ${n} couberam aqui. ` +
+        'Para analise ou total, agrupe e calcule no SQL e consulte de novo. ' +
+        'Se for apresentar a lista, diga que ela esta incompleta.',
+    });
+
+    let baixo = 0;
+    let alto = total;
+    while (baixo < alto) {
+      const meio = Math.ceil((baixo + alto) / 2);
+      if (montar(meio).length <= limite) baixo = meio;
+      else alto = meio - 1;
+    }
+
+    const texto = montar(baixo);
+    if (texto.length <= limite) return texto;
+  }
+
+  return JSON.stringify({
+    tipo_do_erro: 'RETORNO_GRANDE_DEMAIS',
+    o_que_aconteceu: `O retorno tem ${inteiro.length} caracteres e o limite e ${limite}.`,
+    proxima_acao: 'Consulte de novo trazendo menos colunas, agrupando no SQL ou com um recorte menor.',
+    nao_pergunte: true,
+  });
+}
+
 async function enviaMensagemResponses({ data }) {
   const {
     mensagem,
@@ -237,7 +284,7 @@ async function enviaMensagemResponses({ data }) {
         resultados.push({
           type: 'function_call_output',
           call_id: chamada.call_id,
-          output: JSON.stringify(resultado).slice(0, 20000),
+          output: caberNoLimite(resultado),
         });
       }
 
