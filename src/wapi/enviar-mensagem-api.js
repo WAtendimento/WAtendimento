@@ -2,6 +2,7 @@ const axios = require("axios");
 const { criaLogger } = require("../utils/logger");
 const { dividirString } = require("../utils/dividir-string");
 const { atualizarJSONChat } = require("../chat/atualizar-json-chat");
+const { markdownParaWhatsApp } = require("../utils/markdown-para-whatsapp");
 
 /**
  * Função para enviar mensagem via API WAPI.
@@ -38,6 +39,9 @@ async function enviarMensagemAPI(
       "A mensagem deve ser uma string válida e não pode estar vazia."
     );
   }
+
+  // o WhatsApp nao desenha tabela nem titulo: adapta antes de enviar
+  message = markdownParaWhatsApp(message);
 
   // Só adiciona o DDI se for um número puramente numérico com 11 dígitos (ou 9 ou 10)
   const apenasNumeros = /^\d+$/;
