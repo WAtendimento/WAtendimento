@@ -56,7 +56,7 @@ async function lerDominio(tenant, filtro, dominio, supabaseLevops, tenantLevops,
  * sem deploy. Tenant sem linha nenhuma devolve lista vazia, e a chamada ao
  * modelo segue como antes.
  */
-async function buscarFuncoesBot(supabase, tenant, papeisDoUsuario = null, supabaseLevops = null, tenantLevops = null, tabela = 'funcoes_bot') {
+async function buscarFuncoesBot(supabase, tenant, papeisDoUsuario = null, supabaseLevops = null, tenantLevops = null, tabela = 'funcoes_bot', assistente = null) {
   const logger = criaLogger(tenant);
 
   try {
@@ -75,7 +75,16 @@ async function buscarFuncoesBot(supabase, tenant, papeisDoUsuario = null, supaba
     // quem nao usa controle por papel
     const papeis = Array.isArray(papeisDoUsuario) ? papeisDoUsuario : [];
 
-    const definicoes = (data || []).filter(f => {
+    // cada funcao aparece so no assistente que ela declara; sem declarar, e
+    // da consulta. Chamada sem assistente devolve as que nao declaram, que e
+    // o comportamento de antes, e mantem as acoes fora da consulta.
+    const doAssistente = (data || []).filter(f => {
+      const dela = f.instrucoes?.assistente || null;
+      if (!assistente) return dela === null;
+      return (dela || 'consulta') === assistente;
+    });
+
+    const definicoes = doAssistente.filter(f => {
       if (!Array.isArray(f.papeis) || f.papeis.length === 0) return true;
       return f.papeis.some(p => papeis.includes(p));
     });
@@ -83,7 +92,7 @@ async function buscarFuncoesBot(supabase, tenant, papeisDoUsuario = null, supaba
     // os nomes, nao a contagem: com so um numero o modelo nao sabe se a
     // pergunta dele e uma das barradas e acaba chutando
     const liberadas = new Set(definicoes.map(f => f.nome));
-    const barradas = (data || []).filter(f => !liberadas.has(f.nome)).map(f => f.nome);
+    const barradas = doAssistente.filter(f => !liberadas.has(f.nome)).map(f => f.nome);
 
     if (barradas.length) logger.add(`>>> [WAt] fora do papel do usuario: ${barradas.join(', ')}`);
 
@@ -108,6 +117,17 @@ async function buscarFuncoesBot(supabase, tenant, papeisDoUsuario = null, supaba
 
         prop.description = (prop.description || ' ') + ' ' +
           modelo.replace('{valores}', valores.join(', '));
+      }
+
+      // a acao executa so na segunda chamada, com confirmado true depois do
+      // sim da pessoa: o parametro entra sozinho, sem precisar de cadastro
+      if (f.instrucoes?.acao) {
+        parametros.type = parametros.type || 'object';
+        parametros.properties = parametros.properties || {};
+        parametros.properties.confirmado = {
+          type: 'boolean',
+          description: 'true so depois que a pessoa disse sim a mensagem de confirmacao devolvida pela primeira chamada.',
+        };
       }
 
       // o catalogo precisa chegar antes da primeira chamada: SQL que conta

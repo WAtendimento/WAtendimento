@@ -1,4 +1,5 @@
 const { criaLogger } = require('../utils/logger');
+const { executarAcao } = require('./executar-acao');
 
 /**
  * Acha os nomes parecidos com o que a pessoa escreveu.
@@ -86,6 +87,11 @@ async function executarFuncao({ nome, argumentos, definicoes, supabaseLevops, te
       proxima_acao: 'Escolha uma das consultas disponiveis nesta chamada. Nao invente nome de consulta.',
       nao_pergunte: true,
     };
+  }
+
+  // acao cadastrada no banco, no formato de passo do LevOps
+  if (def.instrucoes?.acao) {
+    return executarAcao({ def, argumentos, supabaseLevops, tenantLevops, contextoUsuario, telefoneContato });
   }
 
   // executor proprio do cliente, preso na definicao pelo integra-bot dele
