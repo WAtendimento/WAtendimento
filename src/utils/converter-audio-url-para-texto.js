@@ -1,5 +1,33 @@
 const axios = require("axios");
 const FormData = require("form-data");
+const path = require("path");
+const { createClient } = require("@supabase/supabase-js");
+const { buscarVocabularioAudio } = require("../supabase/buscar-vocabulario-audio");
+
+// todo cliente roda da raiz do bot-e-clientes, com as credenciais do bot em
+// credenciais/supabase.js: lendo dali, o vocabulario vale para qualquer
+// cliente sem mudar o codigo dele
+let clienteBot;
+function conectarBot() {
+  if (clienteBot !== undefined) return clienteBot;
+  try {
+    const { credenciaisSupabase } = require(path.join(process.cwd(), "credenciais", "supabase"));
+    const c = credenciaisSupabase.table_data;
+    clienteBot = { supabase: createClient(c.url, c.token), tabela: c.table_prompts || "prompts" };
+  } catch (e) {
+    console.error("[WAt] Vocabulario de audio: credenciais do bot nao encontradas", e.message);
+    clienteBot = null;
+  }
+  return clienteBot;
+}
+
+// termos do tenant que o Whisper troca por palavra parecida, como o nome da
+// empresa, lidos da linha vocabulario_audio do tenant em prompts
+async function vocabularioDoTenant() {
+  const bot = conectarBot();
+  if (!bot) return "";
+  return buscarVocabularioAudio(bot.supabase, process.env.TENANT, bot.tabela);
+}
 
 /**
  * Faz o download de um áudio a partir de uma URL e envia para a API Whisper da OpenAI para transcrição.
@@ -7,7 +35,7 @@ const FormData = require("form-data");
  * @param {string} urlAudio - URL do áudio a ser transcrito (MP3, WAV, etc.).
  * @returns {Promise<string>} - Texto transcrito do áudio.
  */
-async function transcreverAudioPorUrl(urlAudio, apiKey) {
+async function transcreverAudioPorUrl(urlAudio, apiKey, vocabulario = '') {
   try {
     if (!apiKey) throw new Error('Chave da OpenAI não informada para a transcrição.');
     const respostaAudio = await axios.get(urlAudio, {
@@ -21,6 +49,9 @@ async function transcreverAudioPorUrl(urlAudio, apiKey) {
     form.append("model", "whisper-1");
     form.append("response_format", "text");
     form.append("language", "pt");
+    // o prompt puxa a escrita para os termos do tenant
+    const termos = vocabulario || await vocabularioDoTenant();
+    if (termos) form.append("prompt", termos);
 
     const headers = {
       Authorization: `Bearer ${apiKey}`,
