@@ -75,13 +75,13 @@ async function buscarFuncoesBot(supabase, tenant, papeisDoUsuario = null, supaba
     // quem nao usa controle por papel
     const papeis = Array.isArray(papeisDoUsuario) ? papeisDoUsuario : [];
 
-    // cada funcao aparece so no assistente que ela declara; sem declarar, e
-    // da consulta. Chamada sem assistente devolve as que nao declaram, que e
-    // o comportamento de antes, e mantem as acoes fora da consulta.
+    // cada funcao aparece nos assistentes que declara em instrucoes.assistente,
+    // texto ou lista; sem declarar, e da consulta. Chamada sem assistente vale
+    // como consulta, que e o comportamento de antes.
     const doAssistente = (data || []).filter(f => {
-      const dela = f.instrucoes?.assistente || null;
-      if (!assistente) return dela === null;
-      return (dela || 'consulta') === assistente;
+      const dela = f.instrucoes?.assistente;
+      const lista = dela == null ? ['consulta'] : [].concat(dela);
+      return lista.includes(assistente || 'consulta');
     });
 
     const definicoes = doAssistente.filter(f => {
