@@ -76,6 +76,44 @@ function caberNoLimite(resultado, limite = LIMITE_RETORNO_FUNCAO) {
   });
 }
 
+// o modelo as vezes devolve dois objetos JSON seguidos, e o JSON.parse do
+// texto inteiro falha em todas as tentativas. Separa os objetos de primeiro
+// nivel e fica com o ultimo que traz respostaBot preenchido.
+function separarObjetos(texto) {
+  const objetos = [];
+  let nivel = 0, inicio = -1, emTexto = false, escape = false;
+  for (let i = 0; i < texto.length; i++) {
+    const c = texto[i];
+    if (emTexto) {
+      if (escape) escape = false;
+      else if (c === "\\") escape = true;
+      else if (c === '"') emTexto = false;
+      continue;
+    }
+    if (c === '"') emTexto = true;
+    else if (c === "{") { if (nivel === 0) inicio = i; nivel++; }
+    else if (c === "}" && nivel > 0) {
+      nivel--;
+      if (nivel === 0 && inicio >= 0) { objetos.push(texto.slice(inicio, i + 1)); inicio = -1; }
+    }
+  }
+  return objetos;
+}
+
+function lerJsonDaResposta(texto, logger) {
+  try {
+    return JSON.parse(texto);
+  } catch (erro) {
+    const lidos = separarObjetos(texto)
+      .map(o => { try { return JSON.parse(o); } catch { return null; } })
+      .filter(Boolean);
+    if (lidos.length < 2) throw erro;
+    const comResposta = lidos.filter(o => typeof o.respostaBot === "string" && o.respostaBot.trim());
+    logger.add(`>>> [WAt] Resposta com ${lidos.length} objetos JSON; usando o ultimo com respostaBot`);
+    return { ...lidos[0], ...(comResposta[comResposta.length - 1] || lidos[lidos.length - 1]) };
+  }
+}
+
 async function enviaMensagemResponses({ data }) {
   const {
     mensagem,
@@ -376,7 +414,7 @@ async function enviaMensagemResponses({ data }) {
     }
 
     const cleaned = semNulo.replace(/```json/gi, "").replace(/```/g, "").trim();
-    const parsedContent = JSON.parse(cleaned);
+    const parsedContent = lerJsonDaResposta(cleaned, logger);
 
     // o modelo as vezes devolve o JSON inteiro dentro do proprio campo de
     // texto. O parse de fora aceita, e a pessoa leria o codigo na tela.
