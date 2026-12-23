@@ -14,7 +14,7 @@ const { avaliar, compilar, escopo } = require('./expressao');
  * pessoa informou fica acessivel pelo nome do parametro nas expressoes.
  */
 
-const SEM_TELA = ['call_api', 'chamar_rpc', 'executar_js', 'avisar'];
+const SEM_TELA = ['call_api', 'chamar_rpc', 'executar_js', 'gerar_documento', 'avisar'];
 
 // a confirmacao pedida fica guardada aqui ate o sim, presa a pessoa, a funcao
 // e aos parametros. Sem ela, o modelo chamaria com confirmado true direto.
@@ -198,6 +198,62 @@ async function executarPasso(passo, dados, contexto, ctx) {
     return true;
   }
 
+  // mesmo corpo do gerar_documento do LevOps (useAcao.js), chamando a mesma
+  // funcao do Supabase. Precisa do registro carregado por instrucoes.registro.
+  if (passo.acao === 'gerar_documento') {
+    const registro = contexto.registro;
+    if (!registro?.case_id || !passo.template || !passo.campo_destino) {
+      throw Object.assign(new Error('gerar_documento sem registro, template ou campo_destino'), { configuracao: true });
+    }
+
+    const corpo = {
+      tenant: ctx.tenantLevops,
+      template: passo.template,
+      variaveis: passo.variaveis ? resolver(passo.variaveis, dados, contexto) : {},
+      evento: registro.evento,
+      case_id: registro.case_id,
+      campo_destino: passo.campo_destino,
+      nome_arquivo: passo.nome_arquivo ? resolver(passo.nome_arquivo, dados, contexto) : undefined,
+    };
+
+    const opcoes = { body: corpo };
+    if (process.env.LEVOPS_SERVICE_JWT) {
+      opcoes.headers = { Authorization: 'Bearer ' + process.env.LEVOPS_SERVICE_JWT };
+    }
+
+    const { data: resposta, error } = await ctx.supabaseLevops.functions.invoke('gerar_documento', opcoes);
+
+    let detalhe = resposta?.erro || null;
+    if (!detalhe && error?.context?.json) {
+      try { detalhe = (await error.context.json())?.erro || null; } catch { detalhe = null; }
+    }
+
+    if (error || resposta?.erro) {
+      throw Object.assign(new Error(passo.mensagem_erro || 'Falha ao gerar documento: ' + (detalhe || error?.message || 'erro desconhecido')), { doCadastro: !!passo.mensagem_erro });
+    }
+
+    logger.add(`>>> [WAt] gerar_documento ${passo.template} ok`);
+
+    // a funcao grava o link em campo_destino; ele volta para o modelo
+    // mandar a pessoa
+    const { data: gravado } = await ctx.supabaseLevops
+      .from('events')
+      .select('dados')
+      .eq('tenant_id', ctx.tenantLevops)
+      .eq('evento', registro.evento)
+      .eq('case_id', registro.case_id)
+      .maybeSingle();
+    const url = gravado?.dados?.[passo.campo_destino] || resposta?.url || null;
+    if (url) ctx.documento = url;
+
+    if (passo.acoes_pos_resposta) {
+      await executarLista(passo.acoes_pos_resposta, dados, Object.assign(contexto, { resposta }), ctx);
+    }
+
+    if (passo.mensagem_sucesso) ctx.avisos.push(String(avaliar(passo.mensagem_sucesso, dados, contexto) ?? passo.mensagem_sucesso));
+    return true;
+  }
+
   if (passo.acao === 'executar_js') {
     const fn = compilar(`(function(){ ${passo.codigo} })()`);
     const saida = fn(escopo({ current_datetime: new Date().toISOString(), ...contexto, ...dados }));
@@ -218,7 +274,15 @@ async function executarPasso(passo, dados, contexto, ctx) {
       await atualizarRegistros(saida.atualizar, passo.evento, ctx);
     }
 
-    if (saida.sinal) Object.assign(contexto, saida.sinal);
+    // como no LevOps: o que nao e criar, atualizar, deletar nem sinal grava
+    // no registro em que a acao roda
+    const { sinal, atualizar: _a, criar: _c, deletar: _d, campos: explicitos, ...resto } = saida;
+    const campos = explicitos || (Object.keys(resto).length ? resto : null);
+    if (campos && contexto.registro?.case_id) {
+      await atualizarRegistros([{ case_id: contexto.registro.case_id, evento: contexto.registro.evento, dados: campos }], passo.evento, ctx);
+    }
+
+    if (sinal) Object.assign(contexto, sinal);
     return true;
   }
 
@@ -276,6 +340,79 @@ function mensagemDeConfirmacao(acao, dados, contexto) {
     : alvo.mensagem_confirmacao;
 }
 
+/**
+ * Confere quem pode executar a acao, pelo cadastro em instrucoes.permitir:
+ * { view, params, se, mensagem }. Roda a view com os parametros resolvidos
+ * e avalia se com a resposta. Devolve a mensagem quando nega, ou null.
+ *
+ * Falha ao ler a view nega, porque liberar sem conferir e o erro pior.
+ */
+async function conferirPermissao(permitir, dados, contexto, supabaseLevops) {
+  if (!permitir?.view) return null;
+
+  const mensagem = permitir.mensagem || 'Voce nao tem permissao para esta acao.';
+
+  try {
+    const { data, error } = await supabaseLevops.rpc('executar_view', {
+      p_id: permitir.view,
+      p_params: resolver(permitir.params || {}, dados, contexto),
+    });
+
+    if (error) {
+      console.error('[WAt] permissao: falha na view', permitir.view, error.message);
+      return 'Nao consegui conferir a permissao agora. Tente de novo em instantes.';
+    }
+
+    const resposta = (data || []).map(l => l.dados || l);
+    return avaliar(permitir.se, dados, { ...contexto, resposta }) ? null : mensagem;
+  } catch (e) {
+    console.error('[WAt] permissao:', e.message);
+    return 'Nao consegui conferir a permissao agora. Tente de novo em instantes.';
+  }
+}
+
+/**
+ * Carrega o registro em que a acao roda, por instrucoes.registro:
+ * { evento, campo, valor, rotulo }. valor e expressao sobre os parametros.
+ * Com o parametro registro_case_id, carrega direto por ele.
+ *
+ * Os dados do registro entram por baixo dos parametros, para as expressoes
+ * copiadas do botao da tela funcionarem iguais. Mais de um registro com o
+ * mesmo valor volta a lista para a pessoa escolher.
+ */
+async function carregarRegistro(cfg, dados, contexto, supabaseLevops, tenantLevops) {
+  let q = supabaseLevops
+    .from('events')
+    .select('case_id, dados')
+    .eq('tenant_id', tenantLevops)
+    .eq('evento', cfg.evento);
+
+  if (dados.registro_case_id) {
+    q = q.eq('case_id', dados.registro_case_id);
+  } else {
+    const valor = avaliar(cfg.valor, dados, contexto);
+    if (valor == null || valor === '' || valor === true) return { erro: 'SEM_CHAVE' };
+    q = q.eq('dados->>' + cfg.campo, String(valor));
+  }
+
+  const { data, error } = await q.order('timestamp', { ascending: false }).limit(20);
+  if (error) throw error;
+
+  if (!data?.length) return { erro: 'NAO_ENCONTRADO' };
+
+  if (data.length > 1) {
+    return {
+      erro: 'VARIOS',
+      opcoes: data.map(r => ({
+        registro_case_id: r.case_id,
+        rotulo: cfg.rotulo ? String(avaliar(cfg.rotulo, r.dados || {}, contexto) ?? '') : r.case_id,
+      })),
+    };
+  }
+
+  return { registro: { case_id: data[0].case_id, evento: cfg.evento }, dados: { ...(data[0].dados || {}), case_id: data[0].case_id } };
+}
+
 async function executarAcao({ def, argumentos, supabaseLevops, tenantLevops, contextoUsuario, telefoneContato }) {
   const logger = criaLogger(telefoneContato);
   const nome = def.nome;
@@ -293,7 +430,8 @@ async function executarAcao({ def, argumentos, supabaseLevops, tenantLevops, con
     };
   }
 
-  const { confirmado, ...dados } = argumentos || {};
+  const { confirmado, ...argumentosSemConfirmacao } = argumentos || {};
+  let dados = argumentosSemConfirmacao;
 
   const contexto = {
     usuario: {
@@ -306,8 +444,62 @@ async function executarAcao({ def, argumentos, supabaseLevops, tenantLevops, con
     tenant: tenantLevops,
   };
 
+  // o cadastro de quem pediu, no evento de usuarios do tenant, entra em
+  // usuario: as expressoes copiadas do botao leem os campos dele
+  const cfgUsuario = def.instrucoes.usuario;
+  if (cfgUsuario?.evento) {
+    const { data: linhasUsuario, error: erroUsuario } = await supabaseLevops
+      .from('events')
+      .select('case_id, dados')
+      .eq('tenant_id', tenantLevops)
+      .eq('evento', cfgUsuario.evento)
+      .ilike('dados->>' + (cfgUsuario.campo || 'email'), operador)
+      .limit(1);
+
+    if (erroUsuario) console.error('[WAt] usuario da acao:', erroUsuario.message);
+    const linha = linhasUsuario?.[0];
+    if (linha) contexto.usuario = { ...contexto.usuario, ...(linha.dados || {}), case_id: linha.case_id, email: operador };
+  }
+
+  if (def.instrucoes.registro) {
+    const achado = await carregarRegistro(def.instrucoes.registro, dados, contexto, supabaseLevops, tenantLevops);
+
+    if (achado.erro === 'VARIOS') {
+      return {
+        tipo_do_erro: 'VARIOS_REGISTROS',
+        o_que_aconteceu: 'Ha mais de um registro com esse valor.',
+        opcoes: achado.opcoes,
+        proxima_acao: 'Mostre os rotulos das opcoes a pessoa e pergunte qual. Com a escolha, chame esta funcao de novo com os mesmos parametros e o registro_case_id escolhido.',
+      };
+    }
+
+    if (achado.erro) {
+      return {
+        tipo_do_erro: 'REGISTRO_NAO_ENCONTRADO',
+        o_que_aconteceu: 'Nao encontrei o registro com o valor informado.',
+        proxima_acao: 'Diga que nao encontrou com esse valor e peca para a pessoa conferir. Nao conclua que o registro nao existe.',
+      };
+    }
+
+    contexto.registro = achado.registro;
+    dados = { ...achado.dados, ...dados };
+  }
+
+  // quem pode executar e conferido no banco antes da confirmacao, para a
+  // pessoa sem permissao nao chegar a confirmar uma acao que vai ser negada
+  const negada = await conferirPermissao(def.instrucoes.permitir, dados, contexto, supabaseLevops);
+  if (negada) {
+    logger.add(`>>> [WAt] Acao ${nome} negada pela permissao`);
+    return {
+      tipo_do_erro: 'SEM_PERMISSAO',
+      o_que_aconteceu: negada,
+      proxima_acao: 'Diga a pessoa o_que_aconteceu com essas palavras. Nao execute a acao e nao tente de novo.',
+      nao_pergunte: true,
+    };
+  }
+
   limparVencidas();
-  const chave = chaveConfirmacao(telefoneContato, nome, dados);
+  const chave = chaveConfirmacao(telefoneContato, nome, argumentosSemConfirmacao);
   const mensagem = mensagemDeConfirmacao(acao, dados, contexto);
 
   if (mensagem && !(confirmado === true && pendentes.has(chave))) {
@@ -334,7 +526,7 @@ async function executarAcao({ def, argumentos, supabaseLevops, tenantLevops, con
       sessao: telefoneContato || null,
       chamada_id: chamadaId,
       funcao: nome,
-      parametros: { ...dados, operador },
+      parametros: { ...argumentosSemConfirmacao, operador },
       sucesso: concluiu,
       erro: concluiu ? null : 'nenhum passo atendeu a condicao',
       ms: Date.now() - comecou,
@@ -354,7 +546,10 @@ async function executarAcao({ def, argumentos, supabaseLevops, tenantLevops, con
     return {
       feito: true,
       mensagens: ctx.avisos,
-      proxima_acao: 'Diga a pessoa que a acao foi feita, usando as mensagens quando houver.',
+      ...(ctx.documento ? { documento: ctx.documento } : {}),
+      proxima_acao: ctx.documento
+        ? 'Diga a pessoa que o documento foi gerado e mande o link de documento.'
+        : 'Diga a pessoa que a acao foi feita, usando as mensagens quando houver.',
     };
   } catch (e) {
     logger.add(`>>> [WAt] Acao ${nome} falhou: ${e.message}`);
@@ -364,7 +559,7 @@ async function executarAcao({ def, argumentos, supabaseLevops, tenantLevops, con
       sessao: telefoneContato || null,
       chamada_id: chamadaId,
       funcao: nome,
-      parametros: { ...dados, operador },
+      parametros: { ...argumentosSemConfirmacao, operador },
       sucesso: false,
       erro: e.message,
       ms: Date.now() - comecou,
